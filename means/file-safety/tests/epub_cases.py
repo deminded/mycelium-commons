@@ -74,9 +74,10 @@ cases = [
 if REAL:
     cases.append(("E8_real_book", "quarantine", EPUB, None, open(REAL, "rb").read()))
 
-ok_all = True
+ok_all, executed = True, 0
 env = dict(os.environ, FILE_SAFETY_JOURNAL=os.path.join(FX, "journal.test.log"), PYTHONDONTWRITEBYTECODE="1")
 for name, want, want_mime, why, data in cases:
+    executed += 1
     p = os.path.join(FX, name + ".epub")
     open(p, "wb").write(data)
     r = subprocess.run([sys.executable, "-I", CHECK, p], capture_output=True, text=True, env=env)
@@ -95,5 +96,6 @@ for name, want, want_mime, why, data in cases:
     ok_all &= good
     print("OK  " if good else "FAIL", name, "| ждал", want, want_mime or "", why or "", "| вышло", lab["verdict"], lab["mime"],
           "|", lab["static_reasons"], "| av", lab.get("av"))
-print("ИТОГ:", "все сошлись" if ok_all else "ЕСТЬ РАСХОЖДЕНИЯ", f"({len(cases)} случаев)")
+ok_all &= executed > 0   # an empty run proves nothing (review #2729 r2, P2)
+print("ИТОГ:", "все сошлись" if ok_all else "ЕСТЬ РАСХОЖДЕНИЯ", f"(выполнено {executed} из {len(cases)} случаев)")
 sys.exit(0 if ok_all else 1)

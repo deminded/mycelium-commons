@@ -625,11 +625,13 @@ def ooxml_check(fd, is_docx):
             stories = []
             rels_complete = True
             for info, n in zip(infos, names):
+                if not n.endswith(".rels"):
+                    continue
+                # checked per .rels, not per entry: otherwise the zip order of ordinary parts
+                # decided whether "every .rels was read" (review #2729 r2, P3)
                 if reasons:
                     rels_complete = False
                     break      # decided: no need to build more state from a hostile file
-                if not n.endswith(".rels"):
-                    continue
                 scan = _OoxmlScan(reasons, wml_story=False)
                 _parse_part(zf, info, scan, budget)
                 # source part of "dir/_rels/name.rels" is "dir/name"; package rels -> root

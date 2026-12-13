@@ -512,3 +512,38 @@ def test_static_uids_reads_real_passwd_file(tmp_path):
     for uid, want in ((61234, "unproven"), (61235, "blocked")):
         v = cli.judge({"uid": uid, "results": base}, ["/c"], [], static=static)
         assert v["checks"]["uid"] == want, (uid, v)
+
+
+# ---- #2729 r2 P1: the service and the CLI give one verdict for one name ----
+
+SVG = (b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">'
+       b'<rect width="10" height="10"/></svg>\n')
+
+
+def cli_label(tmp_path, name, data):
+    d = tmp_path / "cli"
+    d.mkdir(exist_ok=True)
+    p = d / name
+    p.write_bytes(data)
+    env = {"PATH": "%s:/usr/bin:/bin" % fake_bin(tmp_path), "LANG": "C.UTF-8",
+           "TMPDIR": str(tmp_path), "FILE_SAFETY_JOURNAL": str(tmp_path / "cli-journal.log")}
+    r = subprocess.run([sys.executable, "-I", "-B", str(CODE / "file_safety_check.py"), str(p)],
+                       capture_output=True, env=env, timeout=60)
+    return json.loads(r.stdout)
+
+
+@pytest.mark.parametrize("name, data, verdict, reason", [
+    ("readme.svg", TEXT, "reject", "svg_name_not_svg_content"),
+    ("readme.SvG. ", TEXT, "reject", "svg_name_not_svg_content"),   # trailing dot and space
+    ("/media/x/doc.txt", TEXT, "quarantine", None),
+    ("pic.svg", SVG, "quarantine", None),
+])
+def test_service_matches_cli_on_svg_name(tmp_path, name, data, verdict, reason):
+    label, rc, tmp = run(tmp_path, frame(data, name=name))
+    cli = cli_label(tmp_path, os.path.basename(name), data)
+    keys = ("mime", "static", "static_reasons", "verdict")
+    assert {k: label[k] for k in keys} == {k: cli[k] for k in keys}
+    assert label["verdict"] == verdict
+    assert (reason in label["static_reasons"]) if reason else label["static_reasons"] == []
+    assert label["file"] == name
+    assert list(tmp.iterdir()) == []

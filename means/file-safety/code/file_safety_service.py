@@ -179,7 +179,12 @@ def main():
         import file_safety_check as fsc
         if size > fsc.MAX_FILE_SIZE_BYTES:
             raise ProtocolError("size_exceeds_limit")
-        path = os.path.join(workdir, "input")
+        # ЗАЧЕМ два имени: проверка судит SVG и по последнему компоненту пути (правило
+        # svg_name_not_svg_content, #2411), а под одним "input" оно через службу недостижимо —
+        # CLI отвергал, служба пропускала те же байты (ревью #2729 r2, P1). Решение — то же
+        # выражение, что в проверке; путь из запроса для записи не берём.
+        svg_named = os.path.basename(name).rstrip(" .").lower().endswith(".svg")
+        path = os.path.join(workdir, "input.svg" if svg_named else "input")
         _receive(inp, size, path)
         label = fsc.check_file(path)
         label["file"] = name

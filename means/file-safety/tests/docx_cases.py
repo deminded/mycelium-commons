@@ -223,13 +223,13 @@ OLE_DEF = lambda d: d.replace(b"</Types>", b'<Default Extension="bin" ContentTyp
 VBA_OVR = lambda d: d.replace(b"</Types>", b'<Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>')
 MACRO_DEF = lambda d: d.replace(b"</Types>", b'<Default Extension="xyz" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/></Types>')
 case("R6-default_oleobject_no_part", "quarantine", rebuild(B, {"[Content_Types].xml": OLE_DEF}))
-case("R6-default_oleobject_bin_present", "reject", rebuild(B, {"[Content_Types].xml": OLE_DEF}, add={"word/embeddings/oleObject1.bin": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
-case("R6-default_oleobject_upper_ext", "reject", rebuild(B, {"[Content_Types].xml": OLE_DEF}, add={"word/embeddings/oleObject1.BIN": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
+case("R6-default_oleobject_bin_present", "reject", rebuild(B, {"[Content_Types].xml": OLE_DEF}, add={"word/embeddings/oleObject1.bin": b"\xd0\xcf\x11\xe0"}), why={"ooxml_active_content_type"})
+case("R6-default_oleobject_upper_ext", "reject", rebuild(B, {"[Content_Types].xml": OLE_DEF}, add={"word/embeddings/oleObject1.BIN": b"\xd0\xcf\x11\xe0"}), why={"ooxml_active_content_type"})
 case("R6-override_vba_no_part", "quarantine", rebuild(B, {"[Content_Types].xml": VBA_OVR}))
-case("R6-override_vba_part_present", "reject", rebuild(B, {"[Content_Types].xml": VBA_OVR}, add={"word/vbaProject.bin": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
-case("R6-override_vba_pct_name", "reject", rebuild(B, {"[Content_Types].xml": lambda d: d.replace(b"</Types>", b'<Override PartName="/word/vba%50roject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>')}, add={"word/vbaProject.bin": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
+case("R6-override_vba_part_present", "reject", rebuild(B, {"[Content_Types].xml": VBA_OVR}, add={"word/vbaProject.bin": b"\xd0\xcf\x11\xe0"}), why={"ooxml_active_content_type"})
+case("R6-override_vba_pct_name", "reject", rebuild(B, {"[Content_Types].xml": lambda d: d.replace(b"</Types>", b'<Override PartName="/word/vba%50roject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>')}, add={"word/vbaProject.bin": b"\xd0\xcf\x11\xe0"}), why={"ooxml_active_content_type"})
 case("R6-default_macro_unused", "quarantine", rebuild(B, {"[Content_Types].xml": MACRO_DEF}))
-case("R6-default_macro_used", "reject", rebuild(B, {"[Content_Types].xml": MACRO_DEF}, add={"word/extra.xyz": b"<x/>"}), why="ooxml_active_content_type")
+case("R6-default_macro_used", "reject", rebuild(B, {"[Content_Types].xml": MACRO_DEF}, add={"word/extra.xyz": b"<x/>"}), why={"ooxml_active_content_type"})
 
 # ---- review r1 of #2729/#2771 ----
 import re as _re
@@ -250,9 +250,22 @@ OLE = "application/vnd.openxmlformats-officedocument.oleObject"
 case("R7-manifest_default_xml_plain", "quarantine", rebuild(B, ct_all_xml_overridden("application/xml")))
 case("R7-manifest_default_xml_ole_unused", "quarantine", rebuild(B, ct_all_xml_overridden(OLE)))
 case("R7-override_benign_beats_active_default", "quarantine", rebuild(B, {"[Content_Types].xml": lambda d: d.replace(b"</Types>", f'<Default Extension="bin" ContentType="{OLE}"/><Override PartName="/word/media/pic.bin" ContentType="image/png"/></Types>'.encode())}, add={"word/media/pic.bin": PNG}))
-case("R7-override_active_beats_benign_default", "reject", rebuild(B, {"[Content_Types].xml": lambda d: d.replace(b"</Types>", b'<Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>')}, add={"word/vbaProject.bin": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
-case("R7-two_dots_last_wins", "reject", rebuild(B, {"[Content_Types].xml": OLE_DEF}, add={"word/embeddings/ole.data.bin": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
-case("R7-no_extension_override", "reject", rebuild(B, {"[Content_Types].xml": lambda d: d.replace(b"</Types>", f'<Override PartName="/word/embeddings/oleObject1" ContentType="{OLE}"/></Types>'.encode())}, add={"word/embeddings/oleObject1": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
+case("R7-override_active_beats_benign_default", "reject", rebuild(B, {"[Content_Types].xml": lambda d: d.replace(b"</Types>", b'<Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>')}, add={"word/vbaProject.bin": b"\xd0\xcf\x11\xe0"}), why={"ooxml_active_content_type"})
+case("R7-two_dots_last_wins", "reject", rebuild(B, {"[Content_Types].xml": OLE_DEF}, add={"word/embeddings/ole.data.bin": b"\xd0\xcf\x11\xe0"}), why={"ooxml_active_content_type"})
+case("R7-no_extension_override", "reject", rebuild(B, {"[Content_Types].xml": lambda d: d.replace(b"</Types>", f'<Override PartName="/word/embeddings/oleObject1" ContentType="{OLE}"/></Types>'.encode())}, add={"word/embeddings/oleObject1": b"\xd0\xcf\x11\xe0"}), why={"ooxml_active_content_type"})
+# R8: the reverse control of ooxml_structure_missing (review #2729 r2, P2/P3). No main
+# relationship and nothing else -> exactly "missing"; with an active relationship in the LAST
+# .rels the reason set must not depend on whether an ordinary part follows it in the zip.
+_ROOT_RELS = zipfile.ZipFile(io.BytesIO(B)).read("_rels/.rels")
+_NO_MAIN = _re.sub(rb'<Relationship [^>]*Type="[^"]*/relationships/officeDocument"[^>]*/>', b"", _ROOT_RELS)
+assert _NO_MAIN != _ROOT_RELS, "the template has no officeDocument relationship to drop"
+_PKG_REL = _NO_MAIN.replace(b"</Relationships>",
+    f'<Relationship Id="rId100" Type="{RT}package" Target="docProps/core.xml"/>'.encode() + b"</Relationships>")
+case("R8-no_main_rel", "reject", rebuild(B, {"_rels/.rels": lambda d: _NO_MAIN}), why={"ooxml_structure_missing"})
+case("R8-no_main_pkg_rel_last", "reject", rebuild(B, drop=("_rels/.rels",), add={"_rels/.rels": _PKG_REL}),
+     why={"ooxml_active_relationship", "ooxml_structure_missing"})
+case("R8-no_main_pkg_rel_then_part", "reject", rebuild(B, drop=("_rels/.rels",), add={"_rels/.rels": _PKG_REL, "customXml/item9.xml": b"<x/>"}),
+     why={"ooxml_active_relationship", "ooxml_structure_missing"})
 case("R7-nested_epub_in_docx", "reject", rebuild(B, add={"word/embeddings/Book.EPUB": b"PK\x03\x04"}), why="nested_archive:")
 
 ok_all, rows = True, []
@@ -273,7 +286,10 @@ for name, want, data, why in cases:
     good = lab["verdict"] == want
     if want == "reject" and why:
         # a refusal for another reason proves nothing about the rule under test
-        good &= any(r.startswith(why) for r in lab["static_reasons"])
+        if isinstance(why, (set, frozenset)):
+            good &= set(lab["static_reasons"]) == why     # a fixed code: the exact set
+        else:
+            good &= any(r.startswith(why) for r in lab["static_reasons"])   # a variable tail
     if want == "quarantine":
         # passed means the static gate passed and the antivirus finished clean
         good &= lab["static"] == "ok" and lab["av"] == "clean"
