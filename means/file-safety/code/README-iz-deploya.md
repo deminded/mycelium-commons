@@ -17,7 +17,7 @@ runuser -u file-safety -- python3 /opt/mycelium/file-safety/file_safety_check.py
 ```
 
 1. **Static gate** (phase 2): real mime-type via `file` (magic bytes, not
-   extension), whitelist, size limit (50MB), polyglot guard, and for zip
+   extension), whitelist, size limit (64 MiB since 13.12.2026, was 50MB), polyglot guard, and for zip
    archives a zip-bomb guard (stdlib central-directory read, no extraction):
    rejects on ratio >100x, >10000 files, >500MB uncompressed, >15 path
    levels, any nested archive.

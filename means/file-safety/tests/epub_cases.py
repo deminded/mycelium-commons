@@ -35,6 +35,13 @@ def epub(extra=None, mimetype_first=True, chapter=TEXT):
     return out.getvalue()
 
 
+def inner_zip_with(name, data):
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        z.writestr(name, data)
+    return b.getvalue()
+
+
 def inner_zip():
     b = io.BytesIO()
     with zipfile.ZipFile(b, "w") as z:
@@ -53,13 +60,16 @@ cases = [
     # static reasons or in the AV token (a refusal for another reason proves nothing:
     # before #2771 every EPUB was refused as not whitelisted), bytes
     ("E1_minimal_book", "quarantine", EPUB, None, epub()),
-    ("E2_mimetype_not_first", "quarantine", None, None, epub(mimetype_first=False)),
+    ("E2_mimetype_not_first", "quarantine", "application/zip", None, epub(mimetype_first=False)),
     ("E3_bomb_ratio", "reject", EPUB, "zip_ratio_", epub({"OEBPS/zero.xhtml": b"\0" * (40 * 1024 * 1024)})),
     ("E4_nested_zip", "reject", EPUB, "nested_archive:", epub({"OEBPS/extra.zip": inner_zip()})),
     ("E5_eicar_inside", "reject", EPUB, "INFECTED:", epub({"OEBPS/e.txt": EICAR})),
     ("E6_opc_manifest_vba_part", "reject", EPUB, "ooxml_active_content_type", epub({"[Content_Types].xml": CT_VBA, "OEBPS/vbaProject.bin": b"\xd0\xcf\x11\xe0"})),
     # named cost: ".otf" is also an OpenDocument template extension, so a font named so is refused
     ("E7_otf_font_named_cost", "reject", EPUB, "nested_archive:", epub({"OEBPS/fonts/f.otf": b"OTTO" + b"\0" * 60})),
+    # a book inside a book or inside a plain zip escapes the quotas like any nested archive
+    ("E9_book_in_book_mixed_case", "reject", EPUB, "nested_archive:", epub({"OEBPS/inner/Book.EPUB": epub()})),
+    ("E10_book_in_zip", "reject", "application/zip", "nested_archive:", inner_zip_with("book.epub", epub())),
 ]
 if REAL:
     cases.append(("E8_real_book", "quarantine", EPUB, None, open(REAL, "rb").read()))
@@ -74,9 +84,14 @@ for name, want, want_mime, why, data in cases:
         lab = json.loads(r.stdout)
     except Exception:
         print("НЕТ JSON", name, r.stderr[-300:]); ok_all = False; continue
-    said = " ".join(lab["static_reasons"]) + " " + str(lab.get("av"))
-    good = (lab["verdict"] == want and (want_mime is None or lab["mime"] == want_mime)
-            and (why is None or why in said))
+    good = lab["verdict"] == want and (want_mime is None or lab["mime"] == want_mime)
+    if why == "INFECTED:":
+        good &= str(lab.get("av")).startswith(why)
+    elif why:
+        good &= any(r.startswith(why) for r in lab["static_reasons"])
+    if want == "quarantine":
+        # passed means the static gate passed and the antivirus finished clean
+        good &= lab.get("static") == "ok" and lab.get("av") == "clean"
     ok_all &= good
     print("OK  " if good else "FAIL", name, "| ждал", want, want_mime or "", why or "", "| вышло", lab["verdict"], lab["mime"],
           "|", lab["static_reasons"], "| av", lab.get("av"))

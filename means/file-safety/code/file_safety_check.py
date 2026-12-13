@@ -102,7 +102,10 @@ ARCHIVE_EXTENSIONS = (".zip", ".gz", ".bz2", ".xz", ".7z", ".rar", ".tar",
                       ".xltm", ".xlsb", ".xlam", ".pptx", ".pptm", ".potx", ".potm",
                       ".ppsx", ".ppsm", ".ppam", ".sldx", ".sldm", ".vsdx", ".vsdm",
                       ".odt", ".ods", ".odp", ".odg", ".odf", ".odb", ".odm", ".ott",
-                      ".ots", ".otp", ".otg", ".odc", ".otc", ".odi", ".oti", ".otf", ".oth")
+                      ".ots", ".otp", ".otg", ".odc", ".otc", ".odi", ".oti", ".otf", ".oth",
+                      # EPUB is admitted as a zip container (#2771); a book packed inside a
+                      # zip or another book would escape the quotas the same way (review r1 P1).
+                      ".epub")
 
 # --- OOXML (Office Open XML) content rules -----------------------------------------
 # Parts are read with a real XML parser and matched by EXPANDED name (namespace URI +
@@ -604,8 +607,11 @@ def ooxml_check(fd, is_docx):
             # The type each PRESENT part opens with, not every type the manifest declares:
             # Word templates carry <Default Extension="bin" ContentType="...oleObject"/>
             # with no .bin part at all (a plain document refused 27.11, #2729). A
-            # declaration that no part takes has nothing to run.
+            # declaration that no part takes has nothing to run. The manifest itself is not
+            # a part (ECMA-376-2 §7.2.3): an unused Default xml must not type it (review r1).
             for n in names:
+                if n == "[content_types].xml":
+                    continue
                 value = declared_type(n)
                 if value and ("macroenabled" in value or value in OOXML_ACTIVE_CONTENT_TYPES):
                     reasons.add("ooxml_active_content_type")
@@ -617,8 +623,10 @@ def ooxml_check(fd, is_docx):
             present = set(names)
             main_ok = False
             stories = []
+            rels_complete = True
             for info, n in zip(infos, names):
                 if reasons:
+                    rels_complete = False
                     break      # decided: no need to build more state from a hostile file
                 if not n.endswith(".rels"):
                     continue
@@ -661,7 +669,9 @@ def ooxml_check(fd, is_docx):
                     reasons.add("ooxml_structure_invalid")
             # a .docx must name an EXISTING main part of a Word main type from the package
             # relationships — a declared-but-absent Override is not a main part (round 3 P3)
-            if is_docx and not main_ok:
+            # only once every .rels was read: after an early refusal main_ok is unknown, and
+            # "missing" would put an unconfirmed reason on the label (review r1 P3)
+            if is_docx and not main_ok and rels_complete:
                 reasons.add("ooxml_structure_missing")
             # 2) field semantics in every part typed as a Word story
             for info, n in zip(infos, names):

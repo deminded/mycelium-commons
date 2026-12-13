@@ -58,7 +58,7 @@ def settings_rels(rel):
 
 B = base_bytes()
 cases = []
-def case(name, want, data): cases.append((name, want, data))
+def case(name, want, data, why=None): cases.append((name, want, data, why))
 
 # ---- round 1 (18) ----
 case("01_clean", "quarantine", B)
@@ -223,19 +223,45 @@ OLE_DEF = lambda d: d.replace(b"</Types>", b'<Default Extension="bin" ContentTyp
 VBA_OVR = lambda d: d.replace(b"</Types>", b'<Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>')
 MACRO_DEF = lambda d: d.replace(b"</Types>", b'<Default Extension="xyz" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/></Types>')
 case("R6-default_oleobject_no_part", "quarantine", rebuild(B, {"[Content_Types].xml": OLE_DEF}))
-case("R6-default_oleobject_bin_present", "reject", rebuild(B, {"[Content_Types].xml": OLE_DEF}, add={"word/embeddings/oleObject1.bin": b"\xd0\xcf\x11\xe0"}))
-case("R6-default_oleobject_upper_ext", "reject", rebuild(B, {"[Content_Types].xml": OLE_DEF}, add={"word/embeddings/oleObject1.BIN": b"\xd0\xcf\x11\xe0"}))
+case("R6-default_oleobject_bin_present", "reject", rebuild(B, {"[Content_Types].xml": OLE_DEF}, add={"word/embeddings/oleObject1.bin": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
+case("R6-default_oleobject_upper_ext", "reject", rebuild(B, {"[Content_Types].xml": OLE_DEF}, add={"word/embeddings/oleObject1.BIN": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
 case("R6-override_vba_no_part", "quarantine", rebuild(B, {"[Content_Types].xml": VBA_OVR}))
-case("R6-override_vba_part_present", "reject", rebuild(B, {"[Content_Types].xml": VBA_OVR}, add={"word/vbaProject.bin": b"\xd0\xcf\x11\xe0"}))
-case("R6-override_vba_pct_name", "reject", rebuild(B, {"[Content_Types].xml": lambda d: d.replace(b"</Types>", b'<Override PartName="/word/vba%50roject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>')}, add={"word/vbaProject.bin": b"\xd0\xcf\x11\xe0"}))
+case("R6-override_vba_part_present", "reject", rebuild(B, {"[Content_Types].xml": VBA_OVR}, add={"word/vbaProject.bin": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
+case("R6-override_vba_pct_name", "reject", rebuild(B, {"[Content_Types].xml": lambda d: d.replace(b"</Types>", b'<Override PartName="/word/vba%50roject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>')}, add={"word/vbaProject.bin": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
 case("R6-default_macro_unused", "quarantine", rebuild(B, {"[Content_Types].xml": MACRO_DEF}))
-case("R6-default_macro_used", "reject", rebuild(B, {"[Content_Types].xml": MACRO_DEF}, add={"word/extra.xyz": b"<x/>"}))
+case("R6-default_macro_used", "reject", rebuild(B, {"[Content_Types].xml": MACRO_DEF}, add={"word/extra.xyz": b"<x/>"}), why="ooxml_active_content_type")
+
+# ---- review r1 of #2729/#2771 ----
+import re as _re
+def ct_all_xml_overridden(xml_default):
+    """Every XML part gets an explicit Override with the type it had; then the Default for
+    "xml" types nothing but the manifest itself, which is not a part (ECMA-376-2 §7.2.3)."""
+    def f(d):
+        zin = zipfile.ZipFile(io.BytesIO(B))
+        s = d.decode("utf-8")
+        have = set(m.lower() for m in _re.findall(r'PartName="([^"]+)"', s))
+        add = "".join(f'<Override PartName="/{n}" ContentType="application/xml"/>'
+                      for n in zin.namelist() if n.endswith(".xml") and n != "[Content_Types].xml"
+                      and "/" + n.lower() not in have)
+        s = _re.sub(r'(<Default Extension="xml" ContentType=")[^"]+(")', lambda m: m.group(1) + xml_default + m.group(2), s)
+        return s.replace("</Types>", add + "</Types>").encode("utf-8")
+    return {"[Content_Types].xml": f}
+OLE = "application/vnd.openxmlformats-officedocument.oleObject"
+case("R7-manifest_default_xml_plain", "quarantine", rebuild(B, ct_all_xml_overridden("application/xml")))
+case("R7-manifest_default_xml_ole_unused", "quarantine", rebuild(B, ct_all_xml_overridden(OLE)))
+case("R7-override_benign_beats_active_default", "quarantine", rebuild(B, {"[Content_Types].xml": lambda d: d.replace(b"</Types>", f'<Default Extension="bin" ContentType="{OLE}"/><Override PartName="/word/media/pic.bin" ContentType="image/png"/></Types>'.encode())}, add={"word/media/pic.bin": PNG}))
+case("R7-override_active_beats_benign_default", "reject", rebuild(B, {"[Content_Types].xml": lambda d: d.replace(b"</Types>", b'<Default Extension="bin" ContentType="application/octet-stream"/><Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>')}, add={"word/vbaProject.bin": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
+case("R7-two_dots_last_wins", "reject", rebuild(B, {"[Content_Types].xml": OLE_DEF}, add={"word/embeddings/ole.data.bin": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
+case("R7-no_extension_override", "reject", rebuild(B, {"[Content_Types].xml": lambda d: d.replace(b"</Types>", f'<Override PartName="/word/embeddings/oleObject1" ContentType="{OLE}"/></Types>'.encode())}, add={"word/embeddings/oleObject1": b"\xd0\xcf\x11\xe0"}), why="ooxml_active_content_type")
+case("R7-nested_epub_in_docx", "reject", rebuild(B, add={"word/embeddings/Book.EPUB": b"PK\x03\x04"}), why="nested_archive:")
 
 ok_all, rows = True, []
 env = dict(os.environ, FILE_SAFETY_JOURNAL=os.path.join(FX, "journal.test.log"))
 ONLY = os.environ.get("ONLY")
-for name, want, data in cases:
+executed = 0
+for name, want, data, why in cases:
     if ONLY and not any(k in name for k in ONLY.split(",")): continue
+    executed += 1
     p = os.path.join(FX, name + (".zip" if "zip" in name.split("_", 1)[-1] and "as_zip" not in name else ".docx"))
     open(p, "wb").write(data)
     t0 = time.time()
@@ -244,6 +270,15 @@ for name, want, data in cases:
     rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024
     try: lab = json.loads(r.stdout)
     except Exception: print("НЕТ JSON", name, r.stderr[-300:]); ok_all = False; continue
-    good = lab["verdict"] == want; ok_all &= good
-    print(("OK  " if good else "FAIL"), name, "| ждал", want, "| вышло", lab["verdict"], "|", lab["mime"].rsplit("/", 1)[-1][-22:], "|", lab["static_reasons"], f"| {dt:.2f}s maxrss≤{rss}MB")
-print("ИТОГ:", "все сошлись" if ok_all else "ЕСТЬ РАСХОЖДЕНИЯ", f"({len(cases)} случаев)")
+    good = lab["verdict"] == want
+    if want == "reject" and why:
+        # a refusal for another reason proves nothing about the rule under test
+        good &= any(r.startswith(why) for r in lab["static_reasons"])
+    if want == "quarantine":
+        # passed means the static gate passed and the antivirus finished clean
+        good &= lab["static"] == "ok" and lab["av"] == "clean"
+    ok_all &= good
+    print(("OK  " if good else "FAIL"), name, "| ждал", want, why or "", "| вышло", lab["verdict"], "|", lab["mime"].rsplit("/", 1)[-1][-22:], "|", lab["static_reasons"], "| av", lab["av"], f"| {dt:.2f}s maxrss≤{rss}MB")
+ok_all &= executed > 0
+print("ИТОГ:", "все сошлись" if ok_all else "ЕСТЬ РАСХОЖДЕНИЯ", f"(выполнено {executed} из {len(cases)} случаев)")
+sys.exit(0 if ok_all else 1)
