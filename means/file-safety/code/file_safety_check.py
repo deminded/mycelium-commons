@@ -58,10 +58,19 @@ MIME_WHITELIST_PREFIXES = (
 # OOXML package must also pass ooxml_check().
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 SVG_MIME = "image/svg+xml"
+# EPUB (#2771): a zip container like .docx. Without it a proper book (mimetype stored
+# first, which libmagic names application/epub+zip) was refused as a polyglot and never
+# reached the antivirus. Listed in ARCHIVE_MIME_TYPES too, so the bomb quotas, the
+# nested-archive rule and, should it carry an OPC manifest, ooxml_check() all apply.
+# Named cost: ".otf" stays an archive extension (OpenDocument formula template), so an
+# EPUB with an embedded OpenType font named *.otf is refused (none of 10 books measured
+# 13.12 had one).
+EPUB_MIME = "application/epub+zip"
 
 MIME_WHITELIST_EXACT = {
     DOCX_MIME,
     SVG_MIME,
+    EPUB_MIME,
     "application/pdf",
     "application/json",
     "application/zip",
@@ -69,7 +78,7 @@ MIME_WHITELIST_EXACT = {
     "message/rfc822",
 }
 
-MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50MB — generous default for text/docs/images
+MAX_FILE_SIZE_BYTES = 64 * 1024 * 1024  # 64 MiB (was 50; 11.12 for a 62 MB recording, #2924). clamscan silently skips files over 100 MB (measured 29.11) — keep below that.
 
 # Archive (zip) quotas — a static gate can't fully sandbox extraction, but
 # reading the central directory writes nothing to disk, so these checks are
@@ -79,7 +88,7 @@ ZIP_MAX_FILE_COUNT = 10_000
 ZIP_MAX_UNCOMPRESSED_BYTES = 500 * 1024 * 1024
 ZIP_MAX_NESTED_DEPTH = 15    # path separators inside the archive as a depth proxy
 
-ARCHIVE_MIME_TYPES = {"application/zip", DOCX_MIME}
+ARCHIVE_MIME_TYPES = {"application/zip", DOCX_MIME, EPUB_MIME}
 
 # Nested-archive extensions. A zip whose members are themselves archives can
 # hide a bomb the flat central-directory listing scores as tiny — depth-by-'/'
@@ -587,14 +596,19 @@ def ooxml_check(fd, is_docx):
             _parse_part(zf, infos[names.index("[content_types].xml")], ct, budget)
             if ct.root is None:
                 raise _Refuse("ooxml_structure_invalid")
-            declared_all = list(ct.defaults.values()) + list(ct.overrides.values())
-            for value in declared_all:
-                if "macroenabled" in value or value in OOXML_ACTIVE_CONTENT_TYPES:
-                    reasons.add("ooxml_active_content_type")
             def declared_type(n):
                 leaf = n.rsplit("/", 1)[-1]
                 return ct.overrides.get("/" + n) or ct.defaults.get(
                     leaf.rsplit(".", 1)[-1] if "." in leaf else "")
+
+            # The type each PRESENT part opens with, not every type the manifest declares:
+            # Word templates carry <Default Extension="bin" ContentType="...oleObject"/>
+            # with no .bin part at all (a plain document refused 27.11, #2729). A
+            # declaration that no part takes has nothing to run.
+            for n in names:
+                value = declared_type(n)
+                if value and ("macroenabled" in value or value in OOXML_ACTIVE_CONTENT_TYPES):
+                    reasons.add("ooxml_active_content_type")
 
             def is_wml_type(t):
                 return bool(t) and t.startswith(OOXML_WML_PART_TYPE_PREFIXES) and t.endswith("xml")

@@ -215,6 +215,22 @@ for tag, enc in (("pct5C_dotdot", "a%5C..%5Cheader.xml"), ("literal_dotdot", "a/
                                                    "word/_rels/document.xml.rels": (lambda e: lambda d: d.replace(b'Target="header1.xml"', ('Target="' + e + '"').encode()))(enc)},
                                                rename={"word/header1.xml": "word/" + enc}))
 
+# ---- #2729: the type each PRESENT part opens with, not every declaration ----
+# Word templates declare Default bin=oleObject with no .bin part (a plain document from a
+# person was refused 27.11). A declaration no part takes is harmless; a part that takes it
+# is refused as before, whatever case or escaping its name uses.
+OLE_DEF = lambda d: d.replace(b"</Types>", b'<Default Extension="bin" ContentType="application/vnd.openxmlformats-officedocument.oleObject"/></Types>')
+VBA_OVR = lambda d: d.replace(b"</Types>", b'<Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>')
+MACRO_DEF = lambda d: d.replace(b"</Types>", b'<Default Extension="xyz" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/></Types>')
+case("R6-default_oleobject_no_part", "quarantine", rebuild(B, {"[Content_Types].xml": OLE_DEF}))
+case("R6-default_oleobject_bin_present", "reject", rebuild(B, {"[Content_Types].xml": OLE_DEF}, add={"word/embeddings/oleObject1.bin": b"\xd0\xcf\x11\xe0"}))
+case("R6-default_oleobject_upper_ext", "reject", rebuild(B, {"[Content_Types].xml": OLE_DEF}, add={"word/embeddings/oleObject1.BIN": b"\xd0\xcf\x11\xe0"}))
+case("R6-override_vba_no_part", "quarantine", rebuild(B, {"[Content_Types].xml": VBA_OVR}))
+case("R6-override_vba_part_present", "reject", rebuild(B, {"[Content_Types].xml": VBA_OVR}, add={"word/vbaProject.bin": b"\xd0\xcf\x11\xe0"}))
+case("R6-override_vba_pct_name", "reject", rebuild(B, {"[Content_Types].xml": lambda d: d.replace(b"</Types>", b'<Override PartName="/word/vba%50roject.bin" ContentType="application/vnd.ms-office.vbaProject"/></Types>')}, add={"word/vbaProject.bin": b"\xd0\xcf\x11\xe0"}))
+case("R6-default_macro_unused", "quarantine", rebuild(B, {"[Content_Types].xml": MACRO_DEF}))
+case("R6-default_macro_used", "reject", rebuild(B, {"[Content_Types].xml": MACRO_DEF}, add={"word/extra.xyz": b"<x/>"}))
+
 ok_all, rows = True, []
 env = dict(os.environ, FILE_SAFETY_JOURNAL=os.path.join(FX, "journal.test.log"))
 ONLY = os.environ.get("ONLY")
