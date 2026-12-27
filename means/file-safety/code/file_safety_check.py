@@ -655,7 +655,10 @@ def ooxml_check(fd, is_docx):
                     stories.append((n, kind, "/".join(parts).lower()))
             for src, kind, story in stories:
                 stype = declared_type(story)
+                # the manifest is always in the package but is never a document part: a link to it
+                # with a main type declared for itself must not count as the main part (#2951)
                 if (src == "_rels/.rels" and kind == "officedocument" and story in present
+                        and story != "[content_types].xml"
                         and stype and any(m in stype for m in OOXML_WML_MAIN_TYPE_MARKERS)):
                     main_ok = True
             wml_package = is_docx or main_ok

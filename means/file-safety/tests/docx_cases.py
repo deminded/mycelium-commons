@@ -268,6 +268,12 @@ case("R8-no_main_pkg_rel_then_part", "reject", rebuild(B, drop=("_rels/.rels",),
      why={"ooxml_active_relationship", "ooxml_structure_missing"})
 case("R7-nested_epub_in_docx", "reject", rebuild(B, add={"word/embeddings/Book.EPUB": b"PK\x03\x04"}), why="nested_archive:")
 
+# the package link names the manifest itself, and the manifest declares itself a main part (#2951)
+case("R8-metadata_is_not_main", "reject", rebuild(B, {
+    "_rels/.rels": lambda d: d.replace(b'Target="word/document.xml"', b'Target="[Content_Types].xml"'),
+    "[Content_Types].xml": lambda d: d.replace(b"</Types>", b'<Override PartName="/[Content_Types].xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'),
+}), why={"ooxml_structure_missing"})
+
 ok_all, rows = True, []
 env = dict(os.environ, FILE_SAFETY_JOURNAL=os.path.join(FX, "journal.test.log"))
 ONLY = os.environ.get("ONLY")
