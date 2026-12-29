@@ -387,7 +387,9 @@ def content_cases():
 
     no_story = {CH: None, TI: None, CSS: None}
     refusal("navigation-only", no_story, flag="convert_epub_no_text")
-    refusal("navigation-only-epub2", no_story, flag="convert_epub_no_text", v=2)
+    # EPUB2 has no nav element: its contents page counts as text and is read.
+    result, _ = convert(make("navigation-only-epub2", no_story, v=2))
+    assert result["ok"] and "Members with no text" in result["epub_summary"], result
     mixed = {**no_story, NAV: base[NAV].replace("</body>", "<p>EXTRA PROSE</p></body>")}
     result, text = convert(make("mixed-navigation", mixed))
     assert result["ok"] and "EXTRA PROSE" in text, result
@@ -455,17 +457,14 @@ def third_review_cases():
     two = source(2)
     opf = re.sub(r' *<item id="(stylesheet1|title_page_xhtml|ch001_xhtml)"[^>]+/>', "", two[OP])
     opf = re.sub(r"<spine.*?</spine>", '<spine toc="ncx"><itemref idref="nav" /></spine>', opf, flags=re.S)
-    prose = two[NAV].replace("</body>", "<div><h1>One</h1><p>STORY</p></div></body>")
+    prose = two[NAV].replace("</body>", '<div><h1>One</h1><p><a id="opening">STORY</a></p></div></body>')
     for key, nav, fragment in (("toc2", two[NAV], ""), ("toc2-frag", two[NAV], "#toc"),
                                ("mix2", prose, ""), ("mix2-frag", prose, "#toc")):
         package = re.sub(r'(<reference type="toc"[^>]*href=")[^"]*', lambda m: m[1] + "nav.xhtml" + fragment, opf)
         assert f'href="nav.xhtml{fragment}"' in package, key
         files = {OP: package, NAV: nav, CH: None, TI: None, CSS: None}
-        if "mix" in key:
-            result, text = convert(make(key, files, v=2))
-            assert result["ok"] and "STORY" in text, (key, result)
-        else:
-            refusal(key, files, flag="convert_epub_no_text", v=2)
+        result, text = convert(make(key, files, v=2))
+        assert result["ok"] and text.count("STORY") == ("mix" in key), (key, result)
 
     refusal("enc-namespace", {EN: enc(CH).replace("<e:", "<").replace("</e:", "</")}, flag="convert_epub_unread")
     path = make("enc-duplicate", {EN: '<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"/>'})

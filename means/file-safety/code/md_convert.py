@@ -265,7 +265,6 @@ BLOCKS = set("""address article aside blockquote body br caption dd details dial
                 fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr
                 li main nav ol p pre section summary table tbody td th thead tr ul""".split())
 RAW_BODIES = set(("script", "style"))
-LABELS = set("a h1 h2 h3 h4 h5 h6".split())  # what an EPUB2 contents page consists of
 
 
 class EpubRefusal(Exception):
@@ -345,8 +344,6 @@ class EpubText(HTMLParser):
         self.bodies = dict.fromkeys(RAW_BODIES, 0)
         self.nav_depth = self.head_depth = 0
         self.has_nav = self.outside_nav = False
-        self.label_depth = 0
-        self.prose = False
         self.characters = 0
 
     def handle_starttag(self, tag, attrs):
@@ -358,7 +355,6 @@ class EpubText(HTMLParser):
         self.nav_depth += local == "nav"
         self.head_depth += local == "head"
         self.has_nav |= local == "nav"
-        self.label_depth += local in LABELS
         if local in BLOCKS:
             self.handle_data("\n")
         for name, value in attrs:
@@ -378,7 +374,6 @@ class EpubText(HTMLParser):
         elif not self.raw_depth:
             self.nav_depth -= local == "nav" and self.nav_depth > 0
             self.head_depth -= local == "head" and self.head_depth > 0
-            self.label_depth -= local in LABELS and self.label_depth > 0
             if local in BLOCKS:
                 self.handle_data("\n")
             if self.cdata_elem == tag:
@@ -391,7 +386,6 @@ class EpubText(HTMLParser):
             self.characters += len(data)
             self.parts.append(data)
             self.outside_nav |= not self.nav_depth and not self.head_depth and bool(data.strip())
-            self.prose |= not self.label_depth and not self.head_depth and bool(data.strip())
 
     def skipped_entity(self, name, is_parameter):
         if not is_parameter:
@@ -477,14 +471,12 @@ def epub_package(package, path, members, notes):
             notes.add("unresolved spine reference")
     if not order:
         notes.add("no readable spine order")
-    legacy_nav = {epub_target(path, ref.get("href")) for ref in package.findall(f"{OPF}guide/{OPF}reference")
-                  if ref.get("type") == "toc"}
     uid = package.get("unique-identifier")
     identifiers = [node for node in package.findall(f"{OPF}metadata/{DC}identifier")
                    if uid and node.get("id") == uid]
     identifier = "".join(identifiers[0].itertext()).translate(str.maketrans("", "", " \t\r\n")) if (
         len(identifiers) == 1) else ""
-    return order, legacy_nav, identifier
+    return order, identifier
 
 
 def epub_encryption(tree):
@@ -589,14 +581,14 @@ def convert_epub(src, md, deadline, result):
                 notes.add("missing or unreadable container rootfile")
             if len(paths) > 1:
                 notes.add("multiple packages")
-            order, legacy_nav, keys = {}, set(), {}
+            order, keys = {}, {}
             if paths:
                 path = paths[0]
                 package = metadata(path, OPF + "package") if path not in encrypted else None
                 if package is None:
                     notes.add("missing or unreadable package")
                 else:
-                    order, legacy_nav, identifier = epub_package(package, path, members, notes)
+                    order, identifier = epub_package(package, path, members, notes)
                     if identifier and encrypted:
                         keys[IDPF_FONT] = hashlib.sha1(identifier.encode()).digest()
                         try:
@@ -626,8 +618,9 @@ def convert_epub(src, md, deadline, result):
                     metadata_only = (name == "mimetype" or name.startswith("META-INF/") or name in package_paths
                                      or parsed.root in (OPF[1:] + "package", "http://www.daisy.org/z3986/2005/ncx/}ncx"))
                     if text and not metadata_only:
-                        has_content |= (parsed.outside_nav if parsed.has_nav
-                                        else parsed.prose or name not in legacy_nav)
+                        # An EPUB2 contents page is ordinary markup: guessing it from the guide refused real
+                        # books in three review rounds, while its text is read anyway.
+                        has_content |= parsed.outside_nav or not parsed.has_nav
                 if text:
                     documents += 1
                     characters += len(text)
