@@ -192,6 +192,12 @@ def process(name, *, inbox=None, outbox=None, work_root=None, reader=None, conve
                     conversion_flags.extend(conversion["flags"])
                     if not conversion["ok"]:
                         result = {"summary": "", "flags": conversion_flags}
+                        if kind == "epub" and "epub_summary" in conversion:
+                            result["epub_summary"] = conversion["epub_summary"]
+                            unread = conversion["epub_unread"]
+                            # Leave room for the rest of intake's 1 MiB queue result.
+                            if len(json.dumps(unread, ensure_ascii=False).encode("utf-8")) < 900_000:
+                                result["epub_unread"] = unread
                     else:
                         target = work_file(conversion["md"], work)
                         archive = work_file(conversion["zip"], work)

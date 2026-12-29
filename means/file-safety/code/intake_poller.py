@@ -597,6 +597,8 @@ def handle_file(msg):
                 tri_line = "\n🔍 триаж: явных инъекций не видно (НЕ гарантия — вектор остаётся)."
             if summary:
                 tri_line += f"\nридер о файле (не доверять как факту): {summary}"
+            if label.get("mime") == "application/epub+zip" and isinstance(tri.get("epub_summary"), str):
+                tri_line += "\nEPUB: " + sanitize_for_chat(tri["epub_summary"])
             # fold the reader's data into the honest label too
             label["llm_triage"] = tri
         else:
