@@ -172,7 +172,7 @@ def process(name, *, inbox=None, outbox=None, work_root=None, reader=None, conve
                 kind = ""
             target = src
             result = None
-            if kind in ("pdf", "docx", "html"):
+            if kind in ("pdf", "docx", "html", "epub"):
                 try:
                     try:
                         os.makedirs(work_root, mode=0o700, exist_ok=True)

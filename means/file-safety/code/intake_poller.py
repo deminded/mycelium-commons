@@ -63,7 +63,7 @@ MD_ZIP_CAPTION = "md-версия, сделана конвертером под 
 # Semantic triage (phase 4) — hand a quarantined file to the detonated reader
 # running as uid fs-triage and wait for its data-only signal. That reader is
 # network-isolated (iptables) and disposable; see fs-triage/triage_reader.py.
-# PDF/DOCX/HTML are converted by fs-triage before reading; other text is read as is.
+# PDF/DOCX/HTML/EPUB are converted by fs-triage before reading; other text is read as is.
 # We NEVER let a triage result upgrade the verdict: quarantine stays quarantine. Triage
 # adds a preview + flags for the owner, nothing more (design doc §4).
 TRIAGE_INBOX = "/opt/mycelium/fs-triage/inbox"
@@ -73,6 +73,7 @@ TRIAGE_CONVERT_KINDS = {
     "application/pdf": "pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
     "text/html": "html",
+    "application/epub+zip": "epub",
 }
 # Coupled to daemon timeouts: conversion 60s + reader 90s + queue/poll margin.
 TRIAGE_WAIT_SECONDS = 170
