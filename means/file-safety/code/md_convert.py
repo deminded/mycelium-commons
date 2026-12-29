@@ -7,6 +7,7 @@ must be a private, empty directory. Parsers inherit the uid's network policy.
 import codecs
 import ctypes
 import hashlib
+import itertools
 import json
 import os
 import posixpath
@@ -257,11 +258,14 @@ IDPF_FONT = "http://www.idpf.org/2008/embedding"
 ADOBE_FONT = "http://ns.adobe.com/pdf/enc#RC"
 XML_ENCODING = re.compile(r"""^<\?xml\s+[^?]*?\bencoding\s*=\s*(['"])([\w.-]+)\1""")
 NOT_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+STRAY_TO_SPACE = {code: " " for code in range(0xa0) if NOT_TEXT.match(chr(code))}
+BOMS = (codecs.BOM_UTF8, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF32_BE)  # UTF-32LE starts as UTF-16LE
 MARKUP = re.compile(r"<(?:[!?]|[^\W\d_]|_)")
 BLOCKS = set("""address article aside blockquote body br caption dd details dialog div dl dt
                 fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr
                 li main nav ol p pre section summary table tbody td th thead tr ul""".split())
 RAW_BODIES = set(("script", "style"))
+LABELS = set("a h1 h2 h3 h4 h5 h6".split())  # what an EPUB2 contents page consists of
 
 
 class EpubRefusal(Exception):
@@ -294,8 +298,9 @@ def epub_decode(raw):
             if match and codecs.lookup(match[2]).name in (encoding, family):
                 return text
             raise UnicodeError("Invalid wide XML declaration")
+    # Only the declaration itself is ASCII: <?xml-stylesheet ...?> may name a file in any script.
     match = XML_ENCODING.match(raw[:raw.index(b"?>") + 2].decode("ascii")) if (
-        raw.startswith(b"<?xml") and b"?>" in raw) else None
+        re.match(rb"<\?xml\s", raw) and b"?>" in raw) else None
     return raw.decode(match[2] if match else "utf-8")
 
 
@@ -340,6 +345,8 @@ class EpubText(HTMLParser):
         self.bodies = dict.fromkeys(RAW_BODIES, 0)
         self.nav_depth = self.head_depth = 0
         self.has_nav = self.outside_nav = False
+        self.label_depth = 0
+        self.prose = False
         self.characters = 0
 
     def handle_starttag(self, tag, attrs):
@@ -351,6 +358,7 @@ class EpubText(HTMLParser):
         self.nav_depth += local == "nav"
         self.head_depth += local == "head"
         self.has_nav |= local == "nav"
+        self.label_depth += local in LABELS
         if local in BLOCKS:
             self.handle_data("\n")
         for name, value in attrs:
@@ -370,6 +378,7 @@ class EpubText(HTMLParser):
         elif not self.raw_depth:
             self.nav_depth -= local == "nav" and self.nav_depth > 0
             self.head_depth -= local == "head" and self.head_depth > 0
+            self.label_depth -= local in LABELS and self.label_depth > 0
             if local in BLOCKS:
                 self.handle_data("\n")
             if self.cdata_elem == tag:
@@ -382,6 +391,7 @@ class EpubText(HTMLParser):
             self.characters += len(data)
             self.parts.append(data)
             self.outside_nav |= not self.nav_depth and not self.head_depth and bool(data.strip())
+            self.prose |= not self.label_depth and not self.head_depth and bool(data.strip())
 
     def skipped_entity(self, name, is_parameter):
         if not is_parameter:
@@ -441,9 +451,11 @@ def epub_summary(documents, characters, no_text, unread, bodies, notes):
     def names(entries):
         shown = ", ".join(entries[:8])
         return shown + (f", … ({len(entries) - 8} more)" if len(entries) > 8 else "")
-    return (f"EPUB extraction\nDocuments read: {documents}\nCharacters: {characters}\n"
+    # Unread goes first: the chat shows only the beginning of this summary.
+    return (f"EPUB extraction\nUnread members: {len(unread)}"
+            + (f", encrypted or not text ({names(unread)})" if unread else "")
+            + f"\nDocuments read: {documents}\nCharacters: {characters}\n"
             f"Members with no text: {len(no_text)}" + (f" ({names(no_text)})" if no_text else "")
-            + f"\nUnread members: {len(unread)}" + (f" ({names(unread)})" if unread else "")
             + f"\nScript bodies skipped: {bodies['script']}\nStyle bodies skipped: {bodies['style']}\n"
             + (f"Package notes: {names(notes)}\n" if notes else ""))
 
@@ -466,7 +478,7 @@ def epub_package(package, path, members, notes):
     if not order:
         notes.add("no readable spine order")
     legacy_nav = {epub_target(path, ref.get("href")) for ref in package.findall(f"{OPF}guide/{OPF}reference")
-                  if ref.get("type") == "toc" and "#" not in ref.get("href", "")}
+                  if ref.get("type") == "toc"}
     uid = package.get("unique-identifier")
     identifiers = [node for node in package.findall(f"{OPF}metadata/{DC}identifier")
                    if uid and node.get("id") == uid]
@@ -476,7 +488,8 @@ def epub_package(package, path, members, notes):
 
 
 def epub_encryption(tree):
-    if tree is None:
+    # Anything but the two expected children is a declaration this code cannot read.
+    if tree is None or any(child.tag not in (ENC + "EncryptedData", ENC + "EncryptedKey") for child in tree):
         return {EPUB_ENCRYPTION: None}
     targets, visited = {}, set()
     for record in tree.findall(".//" + ENC + "EncryptedData"):
@@ -533,7 +546,7 @@ def convert_epub(src, md, deadline, result):
                         if not epub_font(header, len(raw)):
                             raise UnicodeError("Unverified encryption target")
                         return None
-                    if epub_binary(raw):
+                    if not raw.startswith(BOMS) and epub_binary(raw):
                         return None
                     value = epub_decode(raw)
                     decoded += len(value) if value.isascii() else len(value.encode("utf-8"))
@@ -541,10 +554,13 @@ def convert_epub(src, md, deadline, result):
                         raise EpubRefusal("decoded_cap")
                     # Scanned books keep stray controls such as 0x1F for a soft hyphen; one of them must
                     # not refuse a chapter. NUL or a dense scatter still means the bytes are not text.
-                    value, stray = NOT_TEXT.subn(" ", value) if "\0" not in value else (value, len(value))
-                    if stray * 100 > len(value):
+                    # Count first and stop at the limit: replacing before the decision costs 24 MiB per MiB.
+                    limit = len(value) // 100
+                    stray = sum(1 for _ in itertools.islice(NOT_TEXT.finditer(value), limit + 1))
+                    if "\0" in value or stray > limit:
                         raise UnicodeError("Binary control characters")
                     if stray:
+                        value = value.translate(STRAY_TO_SPACE)
                         notes.add("stray control characters replaced by spaces")
                     return value
                 except (UnicodeError, LookupError, OSError, zipfile.BadZipFile, RuntimeError, EOFError, zlib.error):
@@ -561,8 +577,10 @@ def convert_epub(src, md, deadline, result):
                 except (KeyError, ET.ParseError):
                     return None
 
-            encrypted = epub_encryption(metadata(EPUB_ENCRYPTION, OCF + "encryption")) if (
-                EPUB_ENCRYPTION in members) else {}
+            declarations = sum(info.filename == EPUB_ENCRYPTION for info in infos)
+            # Two declarations: a reading app may obey the one not checked here.
+            encrypted = epub_encryption(metadata(EPUB_ENCRYPTION, OCF + "encryption") if (
+                declarations == 1) else None) if declarations else {}
             unread.extend(epub_name(name) for name in encrypted if name not in members)
             container = metadata(EPUB_CONTAINER, OCF + "container")
             paths = [epub_target("", node.get("full-path")) for node in
@@ -608,7 +626,8 @@ def convert_epub(src, md, deadline, result):
                     metadata_only = (name == "mimetype" or name.startswith("META-INF/") or name in package_paths
                                      or parsed.root in (OPF[1:] + "package", "http://www.daisy.org/z3986/2005/ncx/}ncx"))
                     if text and not metadata_only:
-                        has_content |= parsed.outside_nav if parsed.has_nav else name not in legacy_nav
+                        has_content |= (parsed.outside_nav if parsed.has_nav
+                                        else parsed.prose or name not in legacy_nav)
                 if text:
                     documents += 1
                     characters += len(text)

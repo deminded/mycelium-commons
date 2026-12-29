@@ -10,8 +10,10 @@ import shutil
 import sys
 import tempfile
 import time
+import tracemalloc
 from unittest import mock
 import uuid
+import warnings
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
@@ -276,7 +278,7 @@ def daemon_case(key, files, *, refused, version=3):
     stub.write_text(
         "import json,sys,pathlib\n"
         "text=pathlib.Path(sys.argv[1]).read_text()\n"
-        f"assert {CH!r} in text.splitlines()[3] and 'STORY' not in text\n"
+        f"assert {CH!r} in text.splitlines()[4] and 'STORY' not in text\n"
         "print(json.dumps({'summary':'empty chapter reported','flags':[]}))\n"
     )
     daemon.process(path.name, inbox=inbox, outbox=outbox, work_root=work,
@@ -439,6 +441,57 @@ def content_cases():
     print("PASS font-obfuscation")
 
 
+def third_review_cases():
+    chapter = base[CH].split("\n", 1)[1]
+    # A BOM decides before the MPEG header check: FF FE 20 00 used to pass for audio.
+    for key, body in (("bom-space", " " + chapter), ("bom-plain", chapter)):
+        result, text = convert(make(key, {CH: codecs.BOM_UTF16_LE + body.encode("utf-16le")}))
+        assert result["ok"] and text.count("STORY") == 1, (key, result)
+    refusal("bom-nul", {CH: codecs.BOM_UTF16_LE + (" " + chapter + "\0").encode("utf-16le")},
+            flag="convert_epub_unread")
+    result, text = convert(make("pi-cyrillic", {CH: '<?xml-stylesheet href="стиль.css"?>\n' + chapter}))
+    assert result["ok"] and "STORY" in text, result
+
+    two = source(2)
+    opf = re.sub(r' *<item id="(stylesheet1|title_page_xhtml|ch001_xhtml)"[^>]+/>', "", two[OP])
+    opf = re.sub(r"<spine.*?</spine>", '<spine toc="ncx"><itemref idref="nav" /></spine>', opf, flags=re.S)
+    prose = two[NAV].replace("</body>", "<div><h1>One</h1><p>STORY</p></div></body>")
+    for key, nav, fragment in (("toc2", two[NAV], ""), ("toc2-frag", two[NAV], "#toc"),
+                               ("mix2", prose, ""), ("mix2-frag", prose, "#toc")):
+        package = re.sub(r'(<reference type="toc"[^>]*href=")[^"]*', lambda m: m[1] + "nav.xhtml" + fragment, opf)
+        assert f'href="nav.xhtml{fragment}"' in package, key
+        files = {OP: package, NAV: nav, CH: None, TI: None, CSS: None}
+        if "mix" in key:
+            result, text = convert(make(key, files, v=2))
+            assert result["ok"] and "STORY" in text, (key, result)
+        else:
+            refusal(key, files, flag="convert_epub_no_text", v=2)
+
+    refusal("enc-namespace", {EN: enc(CH).replace("<e:", "<").replace("</e:", "</")}, flag="convert_epub_unread")
+    path = make("enc-duplicate", {EN: '<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"/>'})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with zipfile.ZipFile(path, "a") as archive:
+            archive.writestr(EN, enc(CH))
+    result, _ = convert(path)
+    assert result["flags"] == ["convert_epub_unread"], result
+    empty = {EN: '<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"/>'}
+    result, _ = convert(make("enc-empty", empty))
+    assert result["ok"], result
+
+    images = {f"EPUB/images/{i}" + "-photo" * 7 + ".png": b"\x89PNG\r\n\x1a\n" for i in range(8)}
+    result = refusal("chat-preview", {**images, CH: b"\xff"}, flag="convert_epub_unread")
+    assert CH in result["epub_summary"][:120], result
+    # 12 MiB of controls used to take 24 MiB of memory per MiB before the refusal.
+    source_path = make("controls-memory", {CH: b"ab\x1f" * (4 << 20)}, store=(CH,))
+    tracemalloc.start()
+    result, _ = convert(source_path)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert result["flags"] == ["convert_epub_unread"] and peak < 80 << 20, (peak, result)
+    print("PASS third review")
+
+
 def main():
     global ROOT
     with tempfile.TemporaryDirectory(prefix="md-convert-epub-") as directory:
@@ -448,6 +501,7 @@ def main():
         package_cases()
         quota_and_timeout()
         content_cases()
+        third_review_cases()
         daemon_case("daemon-blank", {CH: b""}, refused=False)
         daemon_case("daemon-date2", {**source(2, date=True), CH: ""}, refused=False, version=2)
         daemon_case("daemon-unread", {CH: b"\xff"}, refused=True)
