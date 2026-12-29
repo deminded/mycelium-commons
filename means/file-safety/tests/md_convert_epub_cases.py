@@ -401,6 +401,12 @@ def content_cases():
     refusal("unknown-codec", {CH: b'<?xml version="1.0" encoding="invalid"?><p>Story</p>'},
             flag="convert_epub_unread")
     refusal("decoded-nul", {CH: "<p>A\0B</p>".encode("utf-16")}, flag="convert_epub_unread")
+    # A scanned book: 0x1F where the soft hyphen was. The chapter stays readable and the change is named.
+    result, text = convert(make("stray-control", {CH: html("<p>" + "STORY word " * 40 + "2\x1fe izd</p>")}))
+    assert result["ok"] and "2 e izd" in text and "\x1f" not in text, result
+    assert "stray control characters" in result["epub_summary"], result
+    refusal("dense-control", {CH: html("<p>" + "a\x1f" * 400 + "</p>")}, flag="convert_epub_unread")
+    refusal("single-nul", {CH: html("<p>" + "STORY word " * 40 + "\0</p>")}, flag="convert_epub_unread")
     refusal("missing-encrypted-target", {EN: enc("EPUB/missing")}, flag="convert_epub_unread")
     refusal("encrypted-known-binary", {"cover": b"\x89PNG\r\n\x1a\n", EN: enc("cover")},
             flag="convert_epub_unread")

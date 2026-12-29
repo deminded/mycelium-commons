@@ -539,8 +539,13 @@ def convert_epub(src, md, deadline, result):
                     decoded += len(value) if value.isascii() else len(value.encode("utf-8"))
                     if decoded > EPUB_MAX_UNPACKED_BYTES:
                         raise EpubRefusal("decoded_cap")
-                    if NOT_TEXT.search(value):
+                    # Scanned books keep stray controls such as 0x1F for a soft hyphen; one of them must
+                    # not refuse a chapter. NUL or a dense scatter still means the bytes are not text.
+                    value, stray = NOT_TEXT.subn(" ", value) if "\0" not in value else (value, len(value))
+                    if stray * 100 > len(value):
                         raise UnicodeError("Binary control characters")
+                    if stray:
+                        notes.add("stray control characters replaced by spaces")
                     return value
                 except (UnicodeError, LookupError, OSError, zipfile.BadZipFile, RuntimeError, EOFError, zlib.error):
                     return False
