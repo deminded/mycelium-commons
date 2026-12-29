@@ -2,8 +2,10 @@
 """Offline EPUB conversion cases. Pass case names to run a subset."""
 import codecs
 import contextlib
+from functools import lru_cache
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -238,7 +240,7 @@ def cumulative_output_cap(root):
 def ratio_cap(root):
     repeated = zipfile.ZipInfo("repeat.bin")
     repeated.compress_type = zipfile.ZIP_DEFLATED
-    path = make_book(root, files=((repeated, b"x" * 100_000),))
+    path = make_book(root, files=((repeated, b"x" * 250_000),))
     refuse(path, "convert_epub_ratio_cap")
 
 
@@ -354,6 +356,241 @@ def intake_quarantine(root):
     assert saved["verdict"] == "quarantine" and saved["llm_triage"] == triage, saved
 
 
+REVIEW_OPF = "EPUB/content.opf"
+REVIEW_CHAPTER = "EPUB/text/ch001.xhtml"
+REVIEW_TITLE = "EPUB/text/title_page.xhtml"
+REVIEW_EXTRA = "EPUB/text/appendix"
+REVIEW_ENCRYPTION = "META-INF/encryption.xml"
+REVIEW_REF = '<itemref idref="ch001_xhtml" />'
+RECOVERY = "## EPUB text recovered from source"
+
+
+@lru_cache
+def review_source(version):
+    base.require("pandoc")
+    epub = subprocess.check_output(["pandoc", "-f", "markdown", "-t", f"epub{version}"],
+                                   input=b"% Sample\n% MARTIN\n\n# Overview\n\nSTORY\n")
+    with zipfile.ZipFile(io.BytesIO(epub)) as archive:
+        return {name: archive.read(name) for name in archive.namelist()}
+
+
+def review_book(root, *, version=3, edits=(), files=None, skip=(), store=()):
+    data = review_source(version).copy()
+    data.update(files or {})
+    for name, old, new in edits:
+        source = data[name].decode("utf-8")
+        assert old in source, (name, old)
+        data[name] = source.replace(old, new).encode("utf-8")
+    path = root / "book.epub"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in data.items():
+            if name not in skip:
+                compression = zipfile.ZIP_STORED if name == "mimetype" or name in store else zipfile.ZIP_DEFLATED
+                archive.writestr(name, content, compress_type=compression)
+    return path
+
+
+def review_text(path, *markers, recovery=None):
+    result = base.cli(path, "epub", path.parent / "out")
+    base.check_success(result, "STORY")
+    markdown = Path(result["md"]).read_text(encoding="utf-8")
+    assert "\0" not in markdown and all(marker in markdown for marker in markers), markdown
+    if recovery:
+        assert any(recovery in part.split("\n\n\n", 1)[0] for part in markdown.split(RECOVERY)[1:]), markdown
+    return markdown
+
+
+def recover_review_text(root, variant):
+    edits = {
+        "titlepage": [(REVIEW_TITLE, "</section>", "<p>MARKER</p></section><p>KEEP</p>")],
+        "inline": [(REVIEW_CHAPTER, "<p>STORY</p>",
+                    '<p>STORY</p><textarea readonly="readonly">MARKER</textarea>')],
+        "svg_text": [(REVIEW_CHAPTER, "<p>STORY</p>", '<p>STORY</p>'
+                      '<svg xmlns="http://www.w3.org/2000/svg" width="140" height="40">'
+                      '<text x="1" y="20">MARKER</text></svg>'),
+                     (REVIEW_OPF, 'id="ch001_xhtml"', 'id="ch001_xhtml" properties="svg"')],
+    }
+    markers = ("MARTIN", "KEEP") if variant == "titlepage" else ("MARTIN",)
+    markdown = review_text(review_book(root, edits=edits[variant]), *markers, recovery="MARKER")
+    assert markdown.count("MARKER") == 1, markdown
+
+
+def review_encoding(root, encoding, bom=b"", declaration=None):
+    chapter = review_source(3)[REVIEW_CHAPTER].decode("utf-8")
+    encoding_label = declaration or encoding
+    chapter = chapter.replace("UTF-8", encoding_label.upper()).replace("utf-8", encoding_label)
+    chapter = chapter.replace("STORY", "STORY déjà lu")
+    review_text(review_book(root, files={REVIEW_CHAPTER: bom + chapter.encode(encoding)}), "déjà lu")
+
+
+def review_cipher(target, *, font=False):
+    xml = encryption(target)
+    return xml if font else xml.replace("http://www.idpf.org/2008/embedding",
+                                        "http://www.w3.org/2001/04/xmlenc#aes128-cbc")
+
+
+def review_extra(root, kind, encrypted=False):
+    target = REVIEW_EXTRA
+    edits = []
+    files = {}
+    if kind in ("mixed", "lower"):
+        mime = "Application/XHTML+XML" if kind == "mixed" else "application/xhtml+xml"
+        item = f'<item id="app" href="text/appendix" media-type="{mime}" />'
+        edits.append((REVIEW_OPF, "</manifest>", item + "</manifest>"))
+    elif kind in ("alternate", "alternate_html"):
+        alt = review_source(3)[REVIEW_OPF].replace(b"text/ch001.xhtml", b"text/appendix")
+        if kind == "alternate_html":
+            alt = alt.replace(b'href="text/appendix" media-type="application/xhtml+xml"',
+                              b'href="text/appendix" media-type="text/html"')
+        files["EPUB/second.opf"] = alt
+        ref = '<rootfile full-path="EPUB/second.opf" media-type="application/oebps-package+xml" />'
+        edits.append(("META-INF/container.xml", "</rootfiles>", ref + "</rootfiles>"))
+    else:
+        target += ".xml"
+    files[target] = review_source(3)[REVIEW_CHAPTER].replace(b"STORY", b"MARKER")
+    if kind == "alternate_html":
+        files[target] = b"<!DOCTYPE html><html><body><p>MARKER</p></body></html>"
+    if encrypted:
+        files.update({target: b"opaque", REVIEW_ENCRYPTION: review_cipher(target)})
+        refuse(review_book(root, edits=edits, files=files), "convert_epub_encrypted")
+    else:
+        markdown = review_text(review_book(root, edits=edits, files=files), "MARKER")
+        assert markdown.index("STORY") < markdown.index("## Additional EPUB documents") < markdown.index("MARKER")
+
+
+def review_audio(root):
+    audio = "https://example.invalid/a.mp3"
+    edits = [(REVIEW_OPF, "</manifest>", f'<item id="a" href="{audio}" media-type="audio/mpeg" /></manifest>'),
+             (REVIEW_OPF, 'id="ch001_xhtml"', 'id="ch001_xhtml" properties="remote-resources"'),
+             (REVIEW_CHAPTER, "<p>STORY</p>", f'<p>STORY</p><audio controls="controls" src="{audio}"></audio>')]
+    review_text(review_book(root, edits=edits))
+
+
+def encrypted_binary(root, media):
+    path = review_book(root, edits=[(REVIEW_OPF, "</manifest>",
+        f'<item id="asset" href="opaque" media-type="{media}" /></manifest>')],
+        files={"EPUB/opaque": b"opaque", REVIEW_ENCRYPTION: review_cipher("EPUB/opaque")})
+    if media == "image/png":
+        review_text(path)
+    else:
+        refuse(path, "convert_epub_encrypted")
+
+
+def review_svg_cover(root, with_text=False):
+    shape = '<circle cx="200" cy="300" r="120"/>'
+    if with_text:
+        shape += '<text x="10" y="20">SVG COVER WORDS</text>'
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="400" height="600">{shape}</svg>'
+    edits = [(REVIEW_OPF, "</manifest>", '<item id="cover" href="cover.svg" media-type="image/svg+xml" /></manifest>'),
+             (REVIEW_OPF, '<spine toc="ncx">', '<spine toc="ncx"><itemref idref="cover" />')]
+    path = review_book(root, edits=edits, files={"EPUB/cover.svg": svg.encode()})
+    if with_text:
+        markdown = review_text(path, recovery="SVG COVER WORDS")
+        assert markdown.index("SVG COVER WORDS") < markdown.index("STORY")
+    else:
+        assert "data:image/svg+xml" not in review_text(path)
+
+
+def review_ratio(root, stored=False):
+    lines = "<p>STORY</p>" + '<p class="line">_________________________</p>\n' * 1500
+    path = review_book(root, edits=[(REVIEW_CHAPTER, "<p>STORY</p>", lines)],
+                       store=[REVIEW_CHAPTER] if stored else [])
+    with zipfile.ZipFile(path) as archive:
+        chapter = archive.getinfo(REVIEW_CHAPTER)
+        assert (chapter.file_size > mc.EPUB_MAX_RATIO * chapter.compress_size) is not stored
+        assert sum(member.file_size for member in archive.infolist()) < mc.EPUB_MAX_RATIO * path.stat().st_size
+    markdown = review_text(path)
+    assert "TRUNCATED" in reader.clip(markdown)
+
+
+def review_repeat(root):
+    path = review_book(root, edits=[(REVIEW_CHAPTER, "STORY", "STORY" + " " * 12_000),
+                                    (REVIEW_OPF, REVIEW_REF, REVIEW_REF * 3)])
+    with zipfile.ZipFile(path) as archive:
+        total = sum(info.file_size for info in archive.infolist())
+    with mock.patch.object(mc, "epub_document", wraps=mc.epub_document) as seen:
+        result, _ = convert(path, limits={"EPUB_MAX_UNPACKED_BYTES": total})
+    base.check_success(result, "STORY")
+    staged = [call.args[1] for call in seen.call_args_list]
+    assert sum(item.filename == REVIEW_CHAPTER for item in staged) == 1, staged
+    assert sum(item.file_size for item in staged) <= total, staged
+
+
+def normalized_input_budget(root):
+    data = html("<p>" + "字" * 2000 + "</p>").encode("utf-16")
+    path = make_book(root, chapter=data, files=(("extra.xhtml", data),))
+    with zipfile.ZipFile(path) as archive:
+        total = sum(info.file_size for info in archive.infolist())
+    result, run = convert(path, limits={"EPUB_MAX_UNPACKED_BYTES": total})
+    assert not result["ok"] and result["flags"] == ["convert_epub_unpacked_cap"], result
+    assert run.call_count == 1 and not list((root / "out").iterdir())
+
+
+def review_daemon_blank(root):
+    path = review_book(root, files={REVIEW_CHAPTER: b""})
+    paths = base.daemon_paths(root)
+    paths["converter"] = str(base.CODE / "md_convert.py")
+    ran = root / "reader-ran"
+    Path(paths["reader"]).write_text(f"from pathlib import Path\nPath({str(ran)!r}).touch()\n")
+    path.rename(root / "inbox" / path.name)
+    (root / "inbox" / ("." + path.name + ".kind")).write_text("epub\n")
+    base.daemon.process(path.name, **paths)
+    result = base.assert_daemon_clean(root, path.name)
+    assert result == {"summary": "", "flags": ["convert_epub_no_text"]}, result
+    assert not ran.exists() and not (root / "outbox" / (path.name + ".md.zip")).exists()
+
+
+def review_pandoc_cap(root):
+    path = review_book(root)
+    out = root / "out"
+    with mock.patch.object(mc, "MAX_OUTPUT_BYTES", 128):
+        result = mc.convert(str(path), "epub", str(out))
+    assert not result["ok"] and result["flags"] == ["convert_output_cap"], result
+    assert not list(out.iterdir())
+
+
+def review_tool(root, mode):
+    path = review_book(root)
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    pandoc = bin_dir / "pandoc"
+    action = {"exit7": "sys.exit(7)", "zero": "pass", "timeout": "time.sleep(2)",
+              "cap": "print('a'*2000)", "cleanup": "pass"}[mode]
+    pandoc.write_text(f"#!{sys.executable}\nimport sys,time\ns=sys.stdin.buffer.read()\n"
+                      f"if {mode!r} != 'zero': print('some output', flush=True)\n"
+                      f"if b'STORY' in s: {action}\n")
+    pandoc.chmod(0o700)
+    out = root / "out"
+    orig_reap = mc.reap_descendants
+    calls = 0
+
+    def fail_final_reap():
+        nonlocal calls
+        orig_reap()
+        calls += 1
+        if calls == 2:
+            raise mc.CleanupUnknown()
+
+    limits = {}
+    if mode == "timeout":
+        limits["CONVERT_TIMEOUT"] = 0.5
+    if mode == "cap":
+        limits["MAX_OUTPUT_BYTES"] = 512
+    if mode == "cleanup":
+        limits["reap_descendants"] = fail_final_reap
+    with mock.patch.dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"]), \
+            mock.patch.multiple(mc, **limits) if limits else contextlib.nullcontext():
+        result = mc.convert(str(path), "epub", str(out))
+    if mode == "zero":
+        base.check_success(result, "STORY")
+        assert RECOVERY in Path(result["md"]).read_text()
+    else:
+        flags = {"exit7": "convert_error:CalledProcessError", "timeout": "convert_timeout",
+                 "cap": "convert_output_cap", "cleanup": "convert_cleanup_unknown"}
+        assert not result["ok"] and result["flags"] == [flags[mode]], result
+        assert not list(out.iterdir())
+
+
 CASES = {
     "epub2_order": lambda r: order(r, "2.0"),
     "epub3_order": lambda r: order(r, "3.0"),
@@ -385,8 +622,9 @@ CASES = {
     "xml_cap": lambda r: refuse(make_book(r), "convert_epub_xml_cap", limits={"EPUB_MAX_XML_BYTES": 100}),
     "document_cap": chapter_preflight_cap,
     "transcoded_document_cap": transcoded_document_cap,
-    "unsupported_encoding": lambda r: refuse(make_book(r, chapter=html("UTF-32").encode("utf-32")),
-                                              "convert_epub_broken"),
+    "unsupported_encoding": lambda r: refuse(make_book(
+        r, chapter='<?xml version="1.0" encoding="unknown"?>' + html("Unreadable")),
+        "convert_epub_broken"),
     "output_cap": cumulative_output_cap,
     "timeout": timeout_during_chapter,
     "reader_clip": clip_at_reader,
@@ -394,6 +632,85 @@ CASES = {
     "daemon_real": daemon_real,
     "intake_kind": lambda r: base.intake_case(r, MIME, "epub"),
     "intake_quarantine": intake_quarantine,
+    "review_pandoc2": lambda r: review_text(review_book(r, version=2), "MARTIN"),
+    "review_pandoc3": lambda r: review_text(review_book(r), recovery="MARTIN"),
+    "review_titlepage": lambda r: recover_review_text(r, "titlepage"),
+    "review_inline": lambda r: recover_review_text(r, "inline"),
+    "review_svg_text": lambda r: recover_review_text(r, "svg_text"),
+    "review_blank": lambda r: refuse(review_book(r, files={REVIEW_CHAPTER: b""}),
+                                     "convert_epub_no_text", parser_called=True),
+    "title_and_nav_only": lambda r: refuse(make_book(r, chapter=html(
+        '<h1>Book title</h1><nav><ol><li>First chapter</li></ol></nav>')),
+        "convert_epub_no_text", parser_called=True),
+    "dropped_text_in_link_destination": lambda r: review_text(review_book(r, edits=[
+        (REVIEW_CHAPTER, "<p>STORY</p>", '<p>STORY</p>'
+         '<a href="https://example.invalid/MARKER" title="about MARKER here">Link</a>'
+         '<textarea>MARKER</textarea>')]), recovery="MARKER"),
+    "review_binary": lambda r: refuse(review_book(r, files={REVIEW_CHAPTER: b"\0\xff\x80" * 10}),
+                                      "convert_epub_broken", parser_called=True),
+    "invalid_utf8": lambda r: refuse(make_book(r, chapter=b"\xff\x80bad"), "convert_epub_broken"),
+    "decoded_nul": lambda r: refuse(make_book(r, chapter=html("A\0B").encode("utf-16")), "convert_epub_broken"),
+    "review_utf16le": lambda r: review_encoding(r, "utf-16-le", declaration="utf-16le"),
+    "review_utf16_bom": lambda r: review_encoding(r, "utf-16-le", codecs.BOM_UTF16_LE, "utf-16"),
+    "declared_latin1": lambda r: review_encoding(r, "iso-8859-1"),
+    "utf32": lambda r: review_encoding(r, "utf-32"),
+    "review_second_empty": lambda r: review_text(review_book(r, files={REVIEW_TITLE: b""})),
+    "review_encrypted": lambda r: refuse(review_book(r, files={REVIEW_ENCRYPTION: review_cipher(REVIEW_CHAPTER)}),
+                                         "convert_epub_encrypted"),
+    "review_broken_encryption": lambda r: refuse(review_book(r, files={REVIEW_ENCRYPTION: b"<bad"}),
+                                                "convert_epub_broken"),
+    "review_mixed_extra": lambda r: review_extra(r, "mixed"),
+    "review_mixed_enc": lambda r: review_extra(r, "mixed", encrypted=True),
+    "review_lower_extra": lambda r: review_extra(r, "lower"),
+    "review_lower_enc": lambda r: review_extra(r, "lower", encrypted=True),
+    "review_alt": lambda r: review_extra(r, "alternate"),
+    "review_alt_enc": lambda r: review_extra(r, "alternate", encrypted=True),
+    "alternate_html": lambda r: review_extra(r, "alternate_html"),
+    "review_unlisted": lambda r: review_extra(r, "unlisted"),
+    "unknown_encrypted": lambda r: refuse(review_book(r, files={
+        "EPUB/opaque": b"opaque", REVIEW_ENCRYPTION: review_cipher("EPUB/opaque")}), "convert_epub_encrypted"),
+    "encrypted_binary": lambda r: encrypted_binary(r, "image/png"),
+    "encrypted_unknown_mime": lambda r: encrypted_binary(r, "image/x-unknown"),
+    "review_font": lambda r: review_text(review_book(r, files={
+        "EPUB/font.woff": b"opaque", REVIEW_ENCRYPTION: review_cipher("EPUB/font.woff", font=True)})),
+    "review_prefix": lambda r: review_text(review_book(r, edits=[
+        (REVIEW_OPF, "xmlns:dc=", "xmlns:d="), (REVIEW_OPF, "dc:", "d:"),
+        (REVIEW_OPF, "<spine ", '<o:spine xmlns:o="http://www.idpf.org/2007/opf" '),
+        (REVIEW_OPF, "</spine>", "</o:spine>")])),
+    "review_missing_title": lambda r: refuse(review_book(r, edits=[
+        (REVIEW_OPF, '<dc:title id="epub-title-1">Sample</dc:title>', "")]), "convert_epub_broken"),
+    "review_empty_title": lambda r: refuse(review_book(r, edits=[
+        (REVIEW_OPF, ">Sample</dc:title>", "> </dc:title>")]), "convert_epub_broken"),
+    "review_missing_css": lambda r: review_text(review_book(r, skip=["EPUB/styles/stylesheet1.css"])),
+    "review_missing_chapter": lambda r: refuse(review_book(r, skip=[REVIEW_CHAPTER]), "convert_epub_broken"),
+    "review_matched_case": lambda r: review_text(review_book(
+        r, files={"EPUB/text/CH001.XHTML": review_source(3)[REVIEW_CHAPTER]}, skip=[REVIEW_CHAPTER],
+        edits=[(REVIEW_OPF, "text/ch001.xhtml", "text/CH001.XHTML"),
+               ("EPUB/nav.xhtml", "text/ch001.xhtml", "text/CH001.XHTML")])),
+    "review_wrong_case": lambda r: refuse(review_book(r, edits=[
+        (REVIEW_OPF, "text/ch001.xhtml", "text/CH001.XHTML")]), "convert_epub_broken"),
+    "review_fragment": lambda r: review_text(review_book(r, edits=[
+        (REVIEW_OPF, "text/ch001.xhtml", "text/ch001.xhtml#overview")])),
+    "review_query": lambda r: review_text(review_book(r, edits=[
+        (REVIEW_OPF, "text/ch001.xhtml", "text/ch001.xhtml?v=2#overview")])),
+    "encrypted_query": lambda r: refuse(review_book(r, files={
+        REVIEW_ENCRYPTION: review_cipher("EPUB/text/ch001%2Exhtml?v=2#overview")}), "convert_epub_encrypted"),
+    "review_remote_audio": review_audio,
+    "review_cover": review_svg_cover,
+    "svg_spine_text": lambda r: review_svg_cover(r, with_text=True),
+    "review_nonlinear": lambda r: review_text(review_book(r, edits=[
+        (REVIEW_OPF, REVIEW_REF, REVIEW_REF.replace(" />", ' linear="no" />'))])),
+    "review_ratio": review_ratio,
+    "review_ratio_stored": lambda r: review_ratio(r, stored=True),
+    "review_repeat": review_repeat,
+    "normalized_input_budget": normalized_input_budget,
+    "review_daemon_blank": review_daemon_blank,
+    "review_pandoc_cap": review_pandoc_cap,
+    "review_exit7": lambda r: review_tool(r, "exit7"),
+    "review_zero": lambda r: review_tool(r, "zero"),
+    "review_timeout": lambda r: review_tool(r, "timeout"),
+    "review_cap": lambda r: review_tool(r, "cap"),
+    "review_cleanup": lambda r: review_tool(r, "cleanup"),
 }
 
 

@@ -7,6 +7,8 @@ must be a private, empty directory. Parsers inherit the uid's network policy.
 import codecs
 import ctypes
 import hashlib
+from html import unescape
+from html.parser import HTMLParser
 import json
 import os
 import re
@@ -21,6 +23,7 @@ import time
 import unicodedata
 from urllib.parse import unquote, urlsplit
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 import zipfile
 import zlib
 
@@ -53,8 +56,22 @@ OCF = "{urn:oasis:names:tc:opendocument:xmlns:container}"
 OPF = "{http://www.idpf.org/2007/opf}"
 DC = "{http://purl.org/dc/elements/1.1/}"
 XMLENC = "{http://www.w3.org/2001/04/xmlenc#}"
-HTML_MEDIA_TYPES = {"application/xhtml+xml", "text/html"}
-HTML_SUFFIXES = (".xhtml", ".xht", ".xhtm", ".html", ".htm")
+EPUB_HTML_TYPES = {"application/xhtml+xml", "text/html"}
+SVG_TYPE = "image/svg+xml"
+EPUB_DOCUMENT_SUFFIXES = (".xhtml", ".xht", ".xhtm", ".html", ".htm", ".svg")
+EPUB_DOCUMENT_ROOTS = {"http://www.w3.org/1999/xhtml html", "http://www.w3.org/2000/svg svg"}
+EPUB_BINARY_TYPES = {
+    "application/font-sfnt", "application/font-woff", "application/pdf",
+    "application/vnd.ms-opentype", "application/x-font-opentype", "application/x-font-truetype",
+    "font/otf", "font/ttf", "font/woff", "font/woff2",
+    "image/apng", "image/avif", "image/bmp", "image/gif", "image/jpeg",
+    "image/png", "image/tiff", "image/webp",
+    "audio/aac", "audio/mp4", "audio/mpeg", "audio/ogg", "audio/wav",
+    "video/mp4", "video/mpeg", "video/ogg", "video/webm",
+}
+EPUB_FONT_SUFFIXES = (".otf", ".ttf", ".woff", ".woff2")
+EPUB_FONT_OBFUSCATION = {"http://www.idpf.org/2008/embedding", "http://ns.adobe.com/pdf/enc#RC"}
+EPUB_XML_ENCODING = re.compile(rb"""^<\?xml\s+[^?]*?\bencoding\s*=\s*(['"])([\w.-]+)\1""")
 
 
 class OutputCap(Exception):
@@ -274,7 +291,7 @@ def epub_path(base, href):
         path = unquote(uri.path, errors="strict")
     except ValueError as exc:
         raise EpubRefusal("path") from exc
-    if (uri.scheme or uri.netloc or uri.query or not path or path.startswith("/")
+    if (uri.scheme or uri.netloc or not path or path.startswith("/")
             or "\\" in path or any(ord(ch) < 32 for ch in href + path)):
         raise EpubRefusal("path")
     parts = base.split("/") if base else []
@@ -288,17 +305,18 @@ def epub_path(base, href):
     return "/".join(parts)
 
 
-def epub_members(archive, deadline):
+def epub_members(archive, archive_size, deadline):
     infos = archive.infolist()
     if len(infos) > EPUB_MAX_ENTRIES:
         raise EpubRefusal("entry_cap")
-    if sum(info.file_size for info in infos) > EPUB_MAX_UNPACKED_BYTES:
+    unpacked = sum(info.file_size for info in infos)
+    if unpacked > EPUB_MAX_UNPACKED_BYTES:
         raise EpubRefusal("unpacked_cap")
+    if unpacked > EPUB_MAX_RATIO * archive_size:
+        raise EpubRefusal("ratio_cap")
     members = {}
     for info in infos:
         remaining(deadline)
-        if info.file_size > EPUB_MAX_RATIO * info.compress_size:
-            raise EpubRefusal("ratio_cap")
         # EPUB only uses stored/deflated members, which bound decompressor memory.
         if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
             raise EpubRefusal("broken")
@@ -323,18 +341,7 @@ def epub_xml(archive, member, deadline):
     return root
 
 
-def epub_package(archive, members, deadline):
-    mimetype = members["mimetype"]
-    if mimetype.flag_bits & 1:
-        raise EpubRefusal("encrypted")
-    mime = b"application/epub+zip"
-    if mimetype.file_size != len(mime) or archive.read(mimetype) != mime:
-        raise EpubRefusal("broken")
-    container = epub_xml(archive, members[EPUB_CONTAINER], deadline)
-    rootfile = container.find(f"{OCF}rootfiles/{OCF}rootfile")
-    if container.tag != OCF + "container" or rootfile is None:
-        raise EpubRefusal("broken")
-    opf_path = epub_path("", rootfile.attrib["full-path"])
+def epub_rendition(archive, members, opf_path, documents, ancillary, binary, listed, deadline):
     opf = epub_xml(archive, members[opf_path], deadline)
     metadata = opf.find(OPF + "metadata")
     manifest = opf.findall(f"{OPF}manifest/{OPF}item")
@@ -343,32 +350,84 @@ def epub_package(archive, members, deadline):
         raise EpubRefusal("broken")
     titles = ["".join(node.itertext()).strip() for node in metadata.findall(DC + "title")]
     descriptions = ["".join(node.itertext()).strip() for node in metadata.findall(DC + "description")]
-    if not any(titles):
-        raise EpubRefusal("broken")
-
+    spine_ids = [item.attrib["idref"] for item in spine]
+    in_spine = set(spine_ids)
     base = opf_path.rpartition("/")[0]
     paths = {}
-    documents = {name for name in members if name.lower().endswith(HTML_SUFFIXES)}
     for item in manifest:
         remaining(deadline)
         ident = item.attrib["id"]
-        path = epub_path(base, item.attrib["href"])
-        if not ident or ident in paths or path not in members:
+        if not ident or ident in paths:
+            raise EpubRefusal("broken")
+        media = item.attrib["media-type"].lower()
+        required = media in EPUB_HTML_TYPES or (media == SVG_TYPE and ident in in_spine)
+        href = item.attrib["href"]
+        try:
+            path = epub_path(base, href)
+        except EpubRefusal:
+            if required:
+                raise
+            path = None
+        if required and path not in members:
             raise EpubRefusal("broken")
         paths[ident] = path
-        if item.attrib["media-type"] in HTML_MEDIA_TYPES:
+        if path not in members:
+            continue
+        listed.add(path)
+        if media in EPUB_HTML_TYPES or media == SVG_TYPE:
             documents.add(path)
+            if "nav" in item.get("properties", "").split():
+                ancillary.add(path)
+        elif media in EPUB_BINARY_TYPES:
+            binary.add(path)
+    for ref in opf.findall(f"{OPF}guide/{OPF}reference"):
+        if ref.get("type") in {"toc", "title-page"}:
+            try:
+                ancillary.add(epub_path(base, ref.attrib["href"]))
+            except EpubRefusal:
+                pass  # The optional guide only labels documents already found in the archive.
+    return titles, descriptions, [paths[ident] for ident in spine_ids]
 
-    ordered = [paths[item.attrib["idref"]] for item in spine]
-    if any(path not in documents for path in ordered):
+
+def epub_package(archive, members, deadline):
+    mimetype = members["mimetype"]
+    if mimetype.flag_bits & 1:
+        raise EpubRefusal("encrypted")
+    mime = b"application/epub+zip"
+    if mimetype.file_size != len(mime) or archive.read(mimetype) != mime:
         raise EpubRefusal("broken")
-    in_spine = set(ordered)
-    extra = [name for name in members if name in documents and name not in in_spine]
-    return [text for text in titles + descriptions if text], ordered, extra
+    container = epub_xml(archive, members[EPUB_CONTAINER], deadline)
+    rootfiles = container.findall(f"{OCF}rootfiles/{OCF}rootfile")
+    if container.tag != OCF + "container" or not rootfiles:
+        raise EpubRefusal("broken")
+    packages = dict.fromkeys(epub_path("", item.attrib["full-path"]) for item in rootfiles)
+    documents = {name for name in members if name.lower().endswith(EPUB_DOCUMENT_SUFFIXES)}
+    ancillary, binary = set(), set()
+    listed = set(packages) | {EPUB_CONTAINER, EPUB_ENCRYPTION, "mimetype"}
+    book_titles = set()
+    for index, path in enumerate(packages):
+        titles, descriptions, spine = epub_rendition(
+            archive, members, path, documents, ancillary, binary, listed, deadline)
+        book_titles.update(" ".join(title.split()) for title in titles)
+        if index == 0:
+            if not any(titles):
+                raise EpubRefusal("broken")
+            metadata = [text for text in titles + descriptions if text]
+            first_spine = spine
+
+    for name, member in members.items():
+        if (name not in listed and name not in documents and not member.flag_bits & 1
+                and epub_document_root(archive, member, deadline)):
+            documents.add(name)
+    epub_check_encryption(archive, members, documents, binary, deadline)
+    ordered = dict.fromkeys(path for path in first_spine if path in documents)
+    extra = [name for name in members if name in documents and name not in ordered]
+    return metadata, ordered, extra, ancillary, book_titles
 
 
-def epub_check_encryption(archive, members, documents, deadline):
-    if any(members[name].flag_bits & 1 for name in documents):
+def epub_check_encryption(archive, members, documents, binary, deadline):
+    if any(member.flag_bits & 1 and (name in documents or name not in binary)
+           for name, member in members.items()):
         raise EpubRefusal("encrypted")
     if EPUB_ENCRYPTION not in members:
         return
@@ -384,56 +443,221 @@ def epub_check_encryption(archive, members, documents, deadline):
         target = epub_path("", refs[0].attrib["URI"])
         if target not in members:
             raise EpubRefusal("broken")
-        if target in documents:
+        method = entry.find(XMLENC + "EncryptionMethod")
+        font = (target.lower().endswith(EPUB_FONT_SUFFIXES) and method is not None
+                and method.get("Algorithm") in EPUB_FONT_OBFUSCATION)
+        if target in documents or (target not in binary and not font):
             raise EpubRefusal("encrypted")
 
 
-def epub_document(archive, member, out, outdir, deadline):
-    if member.file_size > EPUB_MAX_DOCUMENT_BYTES:
-        raise EpubRefusal("document_cap")
-    # Pandoc gets bytes as stdin. ZIP names never become paths or tool arguments.
-    with archive.open(member) as stream, tempfile.TemporaryFile(dir=outdir) as source:
+def epub_encoding(prefix):
+    for signatures, encoding in (
+        ((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE), "utf-32"),
+        ((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE), "utf-16"),
+        ((codecs.BOM_UTF8,), "utf-8-sig"),
+        ((b"<\0\0\0",), "utf-32-le"),
+        ((b"\0\0\0<",), "utf-32-be"),
+        ((b"<\0?\0",), "utf-16-le"),
+        ((b"\0<\0?",), "utf-16-be"),
+    ):
+        if prefix.startswith(signatures):
+            return encoding
+    declaration = EPUB_XML_ENCODING.match(prefix)
+    return declaration[2].decode("ascii") if declaration else "utf-8"
+
+
+def epub_text_chunks(archive, member, deadline, *, probe=False):
+    with archive.open(member) as stream:
         remaining(deadline)
-        prefix = stream.peek(4)
-        decoder = None
-        # Pandoc's HTML reader can return garbled text for EPUB's UTF-16 chapters.
-        if prefix.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
-            raise EpubRefusal("broken")
-        if prefix.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-            decoder = codecs.getincrementaldecoder("utf-16")()
-        while True:
+        chunk = stream.read(64 * 1024)
+        encoding = epub_encoding(chunk)
+        try:
+            # Reject byte transforms offered by the codecs registry.
+            b"".decode(encoding)
+            decoder = codecs.getincrementaldecoder(encoding)("replace" if probe else "strict")
+        except LookupError:
+            if not probe:
+                raise
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        while chunk:
+            yield decoder.decode(chunk)
             remaining(deadline)
             chunk = stream.read(64 * 1024)
-            data = decoder.decode(chunk, final=not chunk).encode("utf-8") if decoder else chunk
+        yield decoder.decode(b"", final=True)
+
+
+def epub_document_root(archive, member, deadline):
+    class FoundRoot(Exception):
+        pass
+
+    def start(name, attrs):
+        raise FoundRoot(name)
+
+    # Stop before parsing the body. Expat's external/parameter entity loading stays disabled.
+    parser = expat.ParserCreate(namespace_separator=" ")
+    parser.StartElementHandler = start
+    try:
+        for chunk in epub_text_chunks(archive, member, deadline, probe=True):
+            parser.Parse(chunk, False)
+    except FoundRoot as found:
+        return found.args[0] in EPUB_DOCUMENT_ROOTS
+    except (expat.ExpatError, UnicodeError, LookupError):
+        pass
+    return False
+
+
+class EpubText(HTMLParser):
+    # Match the HTML reader's treatment of head, scripts, styles and comments.
+    # CSS and hidden/aria-hidden attributes do not suppress text in that reader.
+    ignored = {"head", "script", "style", "title", "desc", "defs", "metadata"}
+    blocks = set(("address article aside blockquote body br caption dd div dl dt figcaption figure footer form "
+                  "h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section svg table td text textarea th tr ul").split())
+    void = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+            "param", "source", "track", "wbr"}
+
+    def __init__(self, book_titles):
+        super().__init__()
+        self.book_titles = book_titles
+        self.parts = []
+        self.fragments = []
+        self.chapter_text = False
+        self.root = None
+        self.suppressed = self.ancillary = 0
+        self.scopes = {}
+
+    def flush(self):
+        text = " ".join("".join(self.parts).split())
+        self.parts.clear()
+        if text:
+            self.fragments.append(text)
+            self.chapter_text |= not self.ancillary and text not in self.book_titles
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.rsplit(":", 1)[-1]
+        if self.root is None:
+            self.root = tag
+        attrs = dict(attrs)
+        suppressed = tag in self.ignored
+        ancillary = (tag == "nav"
+                     or bool({"titlepage", "toc"} & set((attrs.get("epub:type") or "").split()))
+                     or bool({"title", "subtitle", "author", "titlepage"} & set((attrs.get("class") or "").split())))
+        if tag in self.blocks or suppressed or ancillary:
+            self.flush()
+        if tag not in self.void and (suppressed or ancillary or tag in self.scopes):
+            self.scopes.setdefault(tag, []).append((suppressed, ancillary))
+            self.suppressed += suppressed
+            self.ancillary += ancillary
+
+    def handle_endtag(self, tag):
+        tag = tag.rsplit(":", 1)[-1]
+        if tag in self.blocks or tag in self.scopes:
+            self.flush()
+        if tag in self.scopes:
+            suppressed, ancillary = self.scopes[tag].pop()
+            self.suppressed -= suppressed
+            self.ancillary -= ancillary
+            if not self.scopes[tag]:
+                del self.scopes[tag]
+
+    def handle_data(self, data):
+        if not self.suppressed:
+            self.parts.append(data)
+
+    def unknown_decl(self, data):
+        if data.startswith("CDATA["):
+            self.handle_data(data.removeprefix("CDATA["))
+
+
+def epub_missing_text(fragments, markdown, deadline):
+    # Compare prose in order, excluding HTML attributes and Markdown link destinations.
+    # The bounded lookahead allows wrapping and markup. Ambiguous matches preserve source text.
+    markdown = re.sub(r"(?<=\])\((?:\\.|[^()\\\n]|\([^()\n]*\))*\)", "", markdown)
+    markdown = re.sub(r"<!--[^<]*?-->", "", markdown)
+    markdown = re.sub(r"(?<!\\)</?([a-zA-Z][\w:-]*)(?:\s[^<>]*?)?\s*/?>",
+                      lambda match: " " if match[1].lower() in EpubText.blocks else "", markdown)
+    markdown = re.sub(r"(?m)^[ \t]*(?:(?:> ?)+|#{1,6} |(?:[-*+]|\d+[.)]) +)", "", markdown)
+    markdown = re.sub(r"\\(.)|[*\x60]|~~|(?<!\w)_|_(?!\w)", lambda match: match[1] or "", markdown)
+    markdown = " " + " ".join(unescape(markdown).split()) + " "
+    offset = 0
+    for fragment in fragments:
+        remaining(deadline)
+        key = " " + fragment + " "
+        position = markdown.find(key, offset, offset + max(4096, 2 * len(key)))
+        if position == -1:
+            yield fragment
+        else:
+            offset = position + len(key) - 1
+
+
+def epub_document(archive, member, out, outdir, deadline, budget, book_titles):
+    if member.file_size > EPUB_MAX_DOCUMENT_BYTES:
+        raise EpubRefusal("document_cap")
+    text = EpubText(book_titles)
+    # Pandoc gets normalized UTF-8 on stdin without exposing archive paths.
+    with tempfile.TemporaryFile(dir=outdir) as source:
+        for chunk in epub_text_chunks(archive, member, deadline):
+            if "\0" in chunk:
+                raise EpubRefusal("broken")
+            data = chunk.encode("utf-8")
             if source.tell() + len(data) > EPUB_MAX_DOCUMENT_BYTES:
                 raise EpubRefusal("document_cap")
             source.write(data)
-            if not chunk:
-                break
+            text.feed(chunk)
+        text.close()
+        text.flush()
+        if text.root == "svg" and not text.fragments:
+            return 0, 0, False
+        size = source.tell()
+        if size > budget:
+            raise EpubRefusal("unpacked_cap")
         source.seek(0)
-        return run_tool(html_command(), outdir, deadline, stdin=source, stdout=out)
+        start = out.tell()
+        code = run_tool(html_command(), outdir, deadline, stdin=source, stdout=out)
+        if code:
+            if out.tell() >= MAX_OUTPUT_BYTES:
+                raise OutputCap()
+            return code, size, False
+        end = out.tell()
+        out.seek(start)
+        markdown = out.read(end - start).decode("utf-8")
+        missing = epub_missing_text(text.fragments, markdown, deadline)
+        for index, fragment in enumerate(missing):
+            if index == 0:
+                out.write(b"\n\n## EPUB text recovered from source\n")
+            literal = re.sub(r"([\\\x60*_\[\]<>#~|!&])", r"\\\1", fragment)
+            out.write(("\n" + literal + "\n").encode("utf-8"))
+            if out.tell() > MAX_OUTPUT_BYTES:
+                raise OutputCap()
+        return 0, size, text.chapter_text
 
 
 def convert_epub(src, md, outdir, deadline):
     remaining(deadline)
     with open(src, "rb") as source:
-        if os.fstat(source.fileno()).st_size > EPUB_MAX_ARCHIVE_BYTES:
+        archive_size = os.fstat(source.fileno()).st_size
+        if archive_size > EPUB_MAX_ARCHIVE_BYTES:
             raise EpubRefusal("archive_cap")
         try:
             with zipfile.ZipFile(source) as archive:
-                members = epub_members(archive, deadline)
-                metadata, ordered, extra = epub_package(archive, members, deadline)
-                epub_check_encryption(archive, members, set(ordered + extra), deadline)
-                with open(md, "wb", buffering=0) as out:
+                members = epub_members(archive, archive_size, deadline)
+                metadata, ordered, extra, ancillary, book_titles = epub_package(archive, members, deadline)
+                budget = EPUB_MAX_UNPACKED_BYTES
+                chapter_text = False
+                with open(md, "w+b", buffering=0) as out:
                     out.write("\n\n".join(metadata).encode("utf-8"))
                     for heading, names in ((b"", ordered), (b"\n\n## Additional EPUB documents", extra)):
                         if names:
                             out.write(heading)
                         for name in names:
                             out.write(b"\n\n")
-                            code = epub_document(archive, members[name], out, outdir, deadline)
+                            code, size, has_text = epub_document(
+                                archive, members[name], out, outdir, deadline, budget, book_titles)
                             if code:
                                 return code
+                            budget -= size
+                            chapter_text |= has_text and name not in ancillary
+                    if not chapter_text:
+                        raise EpubRefusal("no_text")
         except (ET.ParseError, LookupError, ValueError, EOFError, zipfile.BadZipFile, zlib.error) as exc:
             raise EpubRefusal("broken") from exc
     return 0
